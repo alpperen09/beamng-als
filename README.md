@@ -1,6 +1,6 @@
 # BeamNG.drive Universal Anti-Lag System (ALS)
 
-BeamNG.drive (v0.40+) için oyun dosyalarına dokunmadan çalışan, hem stok hem de modlu **tüm turboşarjlı araçlarda** çalışan evrensel **Anti-Lag (ALS) + 2-Step Launch Control + Rolling Anti-Lag** modu.
+BeamNG.drive (v0.40+) için oyun dosyalarına dokunmadan çalışan, hem stok hem de modlu **tüm turboşarjlı araçlarda** tam **Anti-Lag (ALS) + 2-Step Launch Control + Rolling Anti-Lag**, **atmosferik (turbosuz) ve süperşarjlı araçlarda ise 2-Step Launch Control** sunan evrensel mod.
 
 ## Özellikler
 - **Evrensel Turbo Desteği**: Fabrika çıkışı `maxAntilagPower` veya `antiLag` kontrolcüsü olmayan standart ve modlu turbo araçlarda her turbonun kendi `pressurePSI` eğrisini, `wastegate` basıncını, geri-basınç ve sürtünme katsayılarını okuyarak otomatik kalibrasyon yapar.
@@ -12,7 +12,7 @@ BeamNG.drive (v0.40+) için oyun dosyalarına dokunmadan çalışan, hem stok he
   - 2000Hz fizik döngüsünde çalışan kapalı döngülü histerezis kıvılcım kesme (spark-cut) ile hedef devri hassas şekilde tutarken durduğu yerde yüksek boost üretir.
   - Sadece kullanıcının doğrudan bastığı debriyaj (`LShift` / pedal — oyun debriyaj asistanı ile çakışmaz), fren, el freni, boş vites veya `U` tuşu ile çalışır.
   - Kalkış sırasında DCT/Manuel/Sıralı şanzıman debriyajını otomatik ayırıp bırakıldığı anda gecikmesiz fırlatır.
-  - Atmosferik (turbosuz) içten yanmalı araçlarda da NA 2-Step olarak çalışır.
+  - **Atmosferik (NA) ve Süperşarjlı Araçlarda 2-Step Desteği**: Turbosu olmayan içten yanmalı araçlarda da **`Shift + U`** (veya dururken **`U`** basılı tutarak) ayarlanabilir devirli **2-Step Launch Control**, kıvılcım kesme (spark-cut), egzoz patlamaları ve alev efektleri sorunsuz çalışır.
 - **Rolling Anti-Lag (Hareket Halinde Boost Doldurma)**:
   - Giderken gaz + `U` tuşuna basılı tutulduğunda mevcut devri kilitler, hızı korurken turboyu tam basınca yakın (~%95) doldurur; `U` bırakıldığı anda tam basınçla hızlanır.
 - **Gerçekçi Ses, Alev ve Yan Etkiler**:
@@ -21,6 +21,13 @@ BeamNG.drive (v0.40+) için oyun dosyalarına dokunmadan çalışan, hem stok he
 - **Etkileşimli HUD & Radyal Menü**:
   - İsteğe bağlı `Anti-Lag System (ALS)` UI App (boost bar/PSI, hedef boost çizgisi, turbo RPM, EGT sıcaklığı, tıklanabilir mod/2-Step butonları).
   - `E` Radyal Menü -> `Vehicle Features` -> `Anti-Lag System`.
+
+## Araç Uyumluluğu
+| Araç Tipi | Anti-Lag (`Y` / `Shift + Y`) | 2-Step Launch (`Shift + U` / `U`) | Rolling Anti-Lag (`U`) |
+| --- | :---: | :---: | :---: |
+| **Turboşarjlı (Stok & Modlu)** | Evet | Evet (Boost + Spark-Cut) | Evet |
+| **Atmosferik (NA) / Süperşarjlı** | Hayır (Turbo yok) | **Evet (2-Step Spark-Cut + Patlama/Alev)** | Devir Kilidi + Alev (Boost yok) |
+| **Elektrikli (EV)** | Hayır | Hayır | Hayır |
 
 ## Varsayılan Tuşlar (Oyun Genelinde 0 Çakışma)
 Tüm tuşlar BeamNG.drive içinde `Options -> Controls -> Vehicle` menüsünden değiştirilebilir:
