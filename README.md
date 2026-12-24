@@ -34,8 +34,11 @@ Tüm tuşlar BeamNG.drive içinde `Options -> Controls -> Vehicle` menüsünden 
 | **`Alt + K`** | 2-Step Launch Devrini Artır (`+250 RPM`) |
 | **`Alt + J`** | 2-Step Launch Devrini Azalt (`-250 RPM`) |
 
-## Kurulum
-1. Hazır mod paketini (`dist/universal_antilag_als.zip`) indirin veya aşağıdaki komutla kendiniz paketleyin.
+## İndirme ve Kurulum
+- **Direkt İndir (Son Sürüm):** [universal_antilag_als.zip](https://github.com/alpperen09/beamng-als/releases/latest/download/universal_antilag_als.zip)
+- **Tüm Sürümler:** [GitHub Releases](https://github.com/alpperen09/beamng-als/releases/latest)
+
+1. Yukarıdaki bağlantıdan `universal_antilag_als.zip` dosyasını indirin (veya kaynak koddan kendiniz paketleyin).
 2. BeamNG Launcher'da **Manage User Folder -> Open User Folder** yolunu açın (varsayılan olarak `%LOCALAPPDATA%\BeamNG.drive\current\`).
 3. `universal_antilag_als.zip` dosyasını çıkarmadan şu klasöre kopyalayın:
    ```text
