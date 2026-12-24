@@ -1,0 +1,24 @@
+{
+  "domElement": "<anti-lag-hud></anti-lag-hud>",
+  "name": "Anti-Lag System (ALS)",
+  "types": [
+    "ui.apps.categories.vehicle_control",
+    "ui.apps.categories.vehicle_info"
+  ],
+  "description": "Live telemetry and interactive controls for the Universal Anti-Lag System (Street/Sport/Rally ALS, 2-Step Launch, Rolling Anti-Lag).",
+  "css": {
+    "left": "20px",
+    "top": "240px",
+    "width": "275px",
+    "height": "178px",
+    "min-width": "240px",
+    "min-height": "155px"
+  },
+  "author": "UniversalALS",
+  "version": "1.0",
+  "preserveAspectRatio": false,
+  "directive": "antiLagHud",
+  "category": "Dashboard",
+  "isAuxiliary": false,
+  "interactive": "yes"
+}

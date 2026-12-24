@@ -1,0 +1,51 @@
+{
+  "universal_antilag_toggle": {
+    "cat": "vehicle",
+    "order": 35.1,
+    "ctx": "vlua",
+    "onDown": "if extensions.antiLagSystem then extensions.antiLagSystem.toggleEnabled() end",
+    "title": "Anti-Lag System: Toggle ON / OFF",
+    "desc": "Enable or disable the Universal Anti-Lag System (ALS) on turbocharged vehicles."
+  },
+  "universal_antilag_cycle_mode": {
+    "cat": "vehicle",
+    "order": 35.2,
+    "ctx": "vlua",
+    "onDown": "if extensions.antiLagSystem then extensions.antiLagSystem.cycleMode() end",
+    "title": "Anti-Lag System: Cycle Mode (Street / Sport / Rally)",
+    "desc": "Switch between Street (Mild), Sport (Track), and Rally (Full WRC) Anti-Lag maps."
+  },
+  "universal_antilag_manual_hold": {
+    "cat": "vehicle",
+    "order": 35.3,
+    "ctx": "vlua",
+    "onDown": "if extensions.antiLagSystem then extensions.antiLagSystem.setManualHold(true) end",
+    "onUp": "if extensions.antiLagSystem then extensions.antiLagSystem.setManualHold(false) end",
+    "title": "Anti-Lag System: Rolling ALS / Manual Spool (Hold)",
+    "desc": "Hold while moving + on throttle for Rolling Anti-Lag (locks RPM & builds full boost), or hold stationary for instant 2-Step spool."
+  },
+  "universal_antilag_launch_toggle": {
+    "cat": "vehicle",
+    "order": 35.4,
+    "ctx": "vlua",
+    "onDown": "if extensions.antiLagSystem then extensions.antiLagSystem.toggleLaunchControl() end",
+    "title": "Anti-Lag System: Toggle 2-Step Launch Control",
+    "desc": "Enable or disable stationary 2-Step Launch Anti-Lag (works with Brake, Handbrake, Clutch, or Neutral + Throttle)."
+  },
+  "universal_antilag_rpm_up": {
+    "cat": "vehicle",
+    "order": 35.5,
+    "ctx": "vlua",
+    "onDown": "if extensions.antiLagSystem then extensions.antiLagSystem.changeLaunchRPM(250) end",
+    "title": "Anti-Lag System: Launch RPM +250",
+    "desc": "Increase 2-Step Launch Anti-Lag target RPM by 250 RPM."
+  },
+  "universal_antilag_rpm_down": {
+    "cat": "vehicle",
+    "order": 35.6,
+    "ctx": "vlua",
+    "onDown": "if extensions.antiLagSystem then extensions.antiLagSystem.changeLaunchRPM(-250) end",
+    "title": "Anti-Lag System: Launch RPM -250",
+    "desc": "Decrease 2-Step Launch Anti-Lag target RPM by 250 RPM."
+  }
+}

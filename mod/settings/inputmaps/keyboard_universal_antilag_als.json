@@ -1,0 +1,10 @@
+{
+  "bindings": [
+    {"control": "y", "action": "universal_antilag_toggle"},
+    {"control": "shift y", "action": "universal_antilag_cycle_mode"},
+    {"control": "u", "action": "universal_antilag_manual_hold"},
+    {"control": "shift u", "action": "universal_antilag_launch_toggle"},
+    {"control": "alt k", "action": "universal_antilag_rpm_up"},
+    {"control": "alt j", "action": "universal_antilag_rpm_down"}
+  ]
+}
