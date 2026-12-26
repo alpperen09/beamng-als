@@ -16,6 +16,20 @@ local AV_TO_RPM = 9.549296596425384
 local PSI_TO_PA = 6894.757293178
 local PA_TO_PSI = 0.00014503773773
 
+-- Throttle-mapped spool curve for U (Hold/Rolling) & Shift+U (2-Step Launch):
+-- <= 20% throttle is a lower deadzone (zero ALS boost); 20%..100% scales smoothly up to near-max boost.
+local THROTTLE_DEADZONE = 0.20
+local MAX_LAUNCH_BOOST_FRAC = 0.975
+local MAX_ROLLING_BOOST_FRAC = 0.980
+
+local function computeThrottleBoostRatio(pedal, maxBoostFrac)
+  if pedal <= (THROTTLE_DEADZONE + 0.002) then
+    return 0.0, 0.0
+  end
+  local norm = clamp((pedal - THROTTLE_DEADZONE) / (1.0 - THROTTLE_DEADZONE), 0.0, 1.0)
+  return norm * maxBoostFrac, norm
+end
+
 -- Operating modes
 local MODES = {
   off = {
@@ -171,10 +185,13 @@ local sparkCutLatched = false
 local sparkCutMinOnTimer = 0
 local sparkCutJustFired = false
 
--- Audio/Visual timers
+-- Audio/Visual timers & particle telemetry counters
 local bangTimer = 0
 local doubleBangPending = false
 local doubleBangTimer = 0
+local dieselSmokeTimer = 0
+local flameBurstCount = 0
+local smokeBurstCount = 0
 
 -- UI broadcast throttle
 local uiBroadcastTimer = 0
@@ -245,7 +262,29 @@ local function findTurboRPMForPSI(turboTable, maxTurboRPM, targetPSI)
     bestRPM = maxTurboRPM * 0.92
   end
 
-  return clamp(bestRPM, maxTurboRPM * 0.18, maxTurboRPM * 0.98)
+  return clamp(bestRPM, 0, maxTurboRPM * 0.99)
+end
+
+-- Robust diesel engine detection (handles stock vehicles and community diesel mods)
+local function detectDieselEngine(engine)
+  local req = type(engine.requiredEnergyType) == "string" and string.lower(engine.requiredEnergyType) or ""
+  if req == "diesel" then
+    return true
+  end
+  local jdata = (v and v.data and engine.name and v.data[engine.name]) or {}
+  local jReq = type(jdata.requiredEnergyType) == "string" and string.lower(jdata.requiredEnergyType) or ""
+  if jReq == "diesel" then
+    return true
+  end
+  if energyStorage and engine.registeredEnergyStorages then
+    for _, sName in ipairs(engine.registeredEnergyStorages) do
+      local st = energyStorage.getStorage(sName)
+      if st and type(st.energyType) == "string" and string.lower(st.energyType) == "diesel" then
+        return true
+      end
+    end
+  end
+  return false
 end
 
 -- Pick best afterfire sound events for this engine
@@ -255,15 +294,15 @@ local function resolveAfterFireSounds(engine)
   local multi = jdata.sustainedAfterFireSound
   local shift = jdata.shiftAfterFireSound
 
-  -- Fallback smartly if the engine jbeam didn't specify custom afterfire samples
+  -- Fallback to verified built-in BeamNG afterfire audio profiles if jbeam omitted them
   if not single or single == "" then
-    single = "event:>Vehicle>Afterfire>i4_motorsport_01>single"
+    single = "event:>Vehicle>Afterfire>i4_01>single"
   end
   if not multi or multi == "" then
-    multi = "event:>Vehicle>Afterfire>i4_motorsport_01>multi"
+    multi = "event:>Vehicle>Afterfire>i4_01>multi"
   end
   if not shift or shift == "" then
-    shift = "event:>Vehicle>Afterfire>i4_motorsport_01>shift"
+    shift = "event:>Vehicle>Afterfire>i4_01>shift"
   end
 
   return {
@@ -276,6 +315,222 @@ local function resolveAfterFireSounds(engine)
   }
 end
 
+local WANTED_FIXED_UPVALUES = {
+  antilagMaxPower = true,
+  backPressureCoef = true,
+  frictionCoef = true,
+  wearFrictionCoef = true,
+  damageFrictionCoef = true,
+  damageExhaustPowerCoef = true,
+  exhaustPower = true,
+  invTurboInertia = true,
+  maxTurboAV = true,
+  maxExhaustPower = true,
+  wastegateTargetBoost = true,
+  turbo = true,
+  curTurboAV = true,
+  turboPressure = true,
+  turboPressureRaw = true,
+  wastegateFactor = true,
+  bovEngaged = true
+}
+
+local WANTED_GFX_UPVALUES = {
+  maxWastegateLimit = true,
+  maxWastegateStart = true,
+  maxTurboPressure = true,
+  wastegateStartPerGear = true,
+  wastegateRangePerGear = true,
+  wastegateOffset = true,
+  turboDamageThresholdTemperature = true
+}
+
+-- Inspect current turbocharger state and ensure calibrated maxAntilagPower is present.
+-- Preserves any external mod's turbo tune (e.g. ECU stage tuners, boost-by-gear tables, wastegate offsets).
+local function calibrateTurboContext(ctx, forceReinit)
+  local engine = ctx.engine
+  local tc = engine and engine.turbocharger
+  if not tc or not tc.isExisting then
+    ctx.hasTurbo = false
+    return
+  end
+
+  ctx.hasTurbo = true
+  ctx.fnFixed = tc.updateFixedStep
+  ctx.fnGFX = tc.updateGFX
+
+  local uvFixed = findUpvalues(ctx.fnFixed, WANTED_FIXED_UPVALUES)
+  local uvGFX = findUpvalues(ctx.fnGFX, WANTED_GFX_UPVALUES)
+  ctx.upvalues.fixed = uvFixed
+  ctx.upvalues.gfx = uvGFX
+
+  local turboTable = (uvFixed.turbo and uvFixed.turbo.value) or (v and v.data and v.data.turbocharger)
+  ctx.turboTable = turboTable
+
+  local maxTurboAV = (uvFixed.maxTurboAV and uvFixed.maxTurboAV.value) or 10000
+  ctx.maxTurboAV = max(maxTurboAV, 100)
+  ctx.maxTurboRPM = ctx.maxTurboAV * AV_TO_RPM
+
+  local backPressureCoef = (uvFixed.backPressureCoef and uvFixed.backPressureCoef.value) or (turboTable and turboTable.backPressureCoef) or 0.0005
+  local frictionCoef = (uvFixed.frictionCoef and uvFixed.frictionCoef.value) or (turboTable and turboTable.frictionCoef) or 0.01
+  local invTurboInertia = (uvFixed.invTurboInertia and uvFixed.invTurboInertia.value)
+    or (1 / max(0.000003 * (((turboTable and turboTable.inertia) or 1) * 100) * 2.5, 1e-9))
+
+  ctx.backPressureCoef = backPressureCoef
+  ctx.frictionCoef = frictionCoef
+
+  -- Find actual maximum pressure this turbo's pressurePSI curve can deliver
+  local maxCurvePSI = 0
+  if turboTable and type(turboTable.pressurePSI) == "table" then
+    for i = 1, #turboTable.pressurePSI do
+      local pt = turboTable.pressurePSI[i]
+      if pt and pt[2] and pt[2] > maxCurvePSI then
+        maxCurvePSI = pt[2]
+      end
+    end
+  end
+  ctx.maxCurvePSI = maxCurvePSI
+
+  -- Find true highest wastegate target across all gears (handles both scalar and per-gear tables!)
+  local highestWgPSI = 0
+  if turboTable and type(turboTable.wastegateStart) == "table" then
+    for k, sVal in pairs(turboTable.wastegateStart) do
+      if type(sVal) == "number" then
+        local lVal = (type(turboTable.wastegateLimit) == "table" and turboTable.wastegateLimit[k])
+          or (type(turboTable.wastegateLimit) == "number" and turboTable.wastegateLimit)
+          or (sVal + 0.01)
+        local mid = (sVal + lVal) * 0.5
+        if mid > highestWgPSI then highestWgPSI = mid end
+      end
+    end
+  elseif turboTable and type(turboTable.wastegateStart) == "number" then
+    local sVal = turboTable.wastegateStart
+    local lVal = (type(turboTable.wastegateLimit) == "number" and turboTable.wastegateLimit) or (sVal + 0.01)
+    highestWgPSI = (sVal + lVal) * 0.5
+  end
+
+  if highestWgPSI <= 0 then
+    local wgStartPa = uvGFX.maxWastegateStart and uvGFX.maxWastegateStart.value
+    local wgLimitPa = uvGFX.maxWastegateLimit and uvGFX.maxWastegateLimit.value
+    local nominalPa
+    if type(wgStartPa) == "number" and wgStartPa > 0 and type(wgLimitPa) == "number" and wgLimitPa > 0 then
+      nominalPa = (wgStartPa + wgLimitPa) * 0.5
+    else
+      nominalPa = wgLimitPa
+        or (uvGFX.maxTurboPressure and uvGFX.maxTurboPressure.value)
+        or ((electrics.values.turboBoostMax or 15) * PSI_TO_PA)
+    end
+    highestWgPSI = (nominalPa or (15 * PSI_TO_PA)) * PA_TO_PSI
+  end
+
+  -- Preserve any external wastegate offset (e.g. from ECU tuner mods) across tc.init()
+  local savedWgOffsetPa
+  if ctx.wgOverrideActive then
+    savedWgOffsetPa = ctx.externalWgOffsetPa or 0
+    ctx.wgOverrideActive = false
+  else
+    savedWgOffsetPa = (uvGFX.wastegateOffset and uvGFX.wastegateOffset.value) or 0
+    ctx.externalWgOffsetPa = savedWgOffsetPa
+  end
+  local wgOffsetPSI = max(savedWgOffsetPa * PA_TO_PSI, 0)
+
+  local maxWgPSI = max(highestWgPSI + wgOffsetPSI, 4.0)
+  if maxCurvePSI > 4.0 then
+    maxWgPSI = min(maxWgPSI, maxCurvePSI * 0.99)
+  end
+  ctx.maxWastegatePSI = maxWgPSI
+
+  ctx.damageTempThreshold = (uvGFX.turboDamageThresholdTemperature and uvGFX.turboDamageThresholdTemperature.value)
+    or (turboTable and turboTable.damageThresholdTemperature)
+    or 1000
+
+  local origPower = (uvFixed.antilagMaxPower and uvFixed.antilagMaxPower.value) or 0
+  ctx.originalAntilagMaxPower = origPower
+
+  -- Calculate exact turbine RPM for 100% nominal wastegate boost and exact steady-state drag power
+  local fullBoostRPM = findTurboRPMForPSI(turboTable, ctx.maxTurboRPM, ctx.maxWastegatePSI)
+  local fullBoostAV = fullBoostRPM * RPM_TO_AV
+  local steadyDragPower = (fullBoostAV * fullBoostAV * backPressureCoef) + frictionCoef
+  -- Inertia-aware spool power: guarantees fast ~0.50s spool from 0->100% on BOTH low-inertia (0.25) and heavy-inertia (14+) turbos
+  local accelPowerNeeded = fullBoostAV / max(0.50 * 0.01 * invTurboInertia, 1e-6)
+  local calibratedPower = max(steadyDragPower * 1.60, steadyDragPower + accelPowerNeeded, frictionCoef * 2.5, 45)
+  calibratedPower = min(calibratedPower, max(steadyDragPower * 3.0, steadyDragPower + accelPowerNeeded * 1.3))
+  ctx.calibratedAntilagMaxPower = max(origPower, calibratedPower)
+
+  -- Centered PID trim around exact analytical feedforward (scales cleanly across 60k-250k RPM turbos)
+  -- BeamNG PIDParallel: integralInCoef unwinds when error opposes integral; min/maxIntegral are in raw error*dt units
+  local kp = clamp(1.15 / max(fullBoostAV * 0.20, 100), 0.00015, 0.015)
+  local ki = kp * 0.45
+  ctx.pid = newPIDParallel(kp, ki, 0.0, -0.55, 0.85, 3, 1, -0.25 / max(ki, 1e-6), 0.35 / max(ki, 1e-6))
+
+  ctx.fullBoostRPM = fullBoostRPM
+  ctx.fullBoostAV = fullBoostAV
+
+  -- Sandbox-safe official turbocharger.init() injection:
+  -- Sets calibrated maxAntilagPower while keeping every parameter of the current (stock or mod-tuned) turbo intact.
+  -- When ALS is OFF, antilagCoef == 0 -> antilagPower == 0 (zero impact on normal driving).
+  if (forceReinit or origPower < calibratedPower * 0.85) and turboTable and type(tc.init) == "function" then
+    local patchedData = deepcopy(turboTable)
+    patchedData.turboPressureCurve = nil
+    patchedData.turboExhaustCurve = nil
+    patchedData.turboEfficiencyCurve = nil
+    patchedData.maxAntilagPower = ctx.calibratedAntilagMaxPower
+    tc.init(engine, patchedData)
+
+    if savedWgOffsetPa ~= 0 and type(tc.setWastegateOffset) == "function" then
+      tc.setWastegateOffset(savedWgOffsetPa * PA_TO_PSI)
+    end
+
+    -- Refresh upvalue handles after re-init
+    ctx.fnFixed = tc.updateFixedStep
+    ctx.fnGFX = tc.updateGFX
+    ctx.upvalues.fixed = findUpvalues(ctx.fnFixed, WANTED_FIXED_UPVALUES)
+    ctx.upvalues.gfx = findUpvalues(ctx.fnGFX, WANTED_GFX_UPVALUES)
+    ctx.turboTable = (ctx.upvalues.fixed.turbo and ctx.upvalues.fixed.turbo.value) or turboTable
+    local verifiedPower = (ctx.upvalues.fixed.antilagMaxPower and ctx.upvalues.fixed.antilagMaxPower.value) or 0
+    ctx.activeAntilagMaxPower = max(verifiedPower, 1)
+    ctx.patchedPower = (verifiedPower >= ctx.calibratedAntilagMaxPower * 0.9)
+    log("I", "antiLagSystem", string.format(
+      "Turbo %s calibrated for Universal ALS: maxBoost=%.1f PSI, fullBoostRPM=%.0f, steadyDrag=%.1f, ALPower=%.1f (orig=%.1f, verified=%.1f)",
+      ctx.name, ctx.maxWastegatePSI, fullBoostRPM, steadyDragPower, ctx.calibratedAntilagMaxPower, origPower, verifiedPower
+    ))
+  else
+    ctx.activeAntilagMaxPower = max(origPower, 1)
+    ctx.patchedPower = (origPower > 0)
+    log("I", "antiLagSystem", string.format(
+      "Turbo %s using native ALS power: maxBoost=%.1f PSI, fullBoostRPM=%.0f, steadyDrag=%.1f, ALPower=%.1f",
+      ctx.name, ctx.maxWastegatePSI, fullBoostRPM, steadyDragPower, origPower
+    ))
+  end
+end
+
+-- Watchdog: detects if an external mod (e.g. ECU Tuner stage change) re-initialized turbocharger and wiped maxAntilagPower
+local function syncTurboCalibrationIfChanged(ctx, dt)
+  if not ctx.hasTurbo or not ctx.upvalues.fixed then
+    return
+  end
+  ctx.recalCooldown = max((ctx.recalCooldown or 0) - dt, 0)
+  if ctx.recalCooldown > 0 then
+    return
+  end
+
+  local uvF = ctx.upvalues.fixed
+  local liveTurboTable = uvF.turbo and getUpvalue(ctx.fnFixed, uvF.turbo.index)
+  local liveAlMax = uvF.antilagMaxPower and getUpvalue(ctx.fnFixed, uvF.antilagMaxPower.index)
+
+  local tableReplaced = (liveTurboTable ~= nil and liveTurboTable ~= ctx.turboTable)
+  local powerWiped = (type(liveAlMax) == "number" and liveAlMax < max(ctx.calibratedAntilagMaxPower * 0.5, 10))
+
+  if tableReplaced or powerWiped then
+    ctx.recalCooldown = 0.35
+    -- Sync updated engine maxRPM in case ECU tuner changed rev limiter too
+    if ctx.engine and ctx.engine.maxRPM then
+      ctx.maxRPM = ctx.engine.maxRPM
+    end
+    calibrateTurboContext(ctx, false)
+  end
+end
+
 local function inspectEngine(engine)
   local ctx = {
     engine = engine,
@@ -283,135 +538,34 @@ local function inspectEngine(engine)
     hasTurbo = false,
     idleRPM = engine.idleRPM or 800,
     maxRPM = engine.maxRPM or 6500,
-    isDiesel = (engine.requiredEnergyType == "diesel"),
+    isDiesel = detectDieselEngine(engine),
     sounds = resolveAfterFireSounds(engine),
-    pid = newPIDParallel(0.012, 0.002, 0.0, 0, 1, 1, 3, -0.25, 0.35),
-    antilagCoefSmoother = newTemporalSmoothing(12, 16),
+    pid = newPIDParallel(0.001, 0.0003, 0.0, -0.55, 0.85, 1, 3, -0.25, 0.35),
+    antilagCoefSmoother = newTemporalSmoothing(22, 22),
     currentCoef = 0,
     targetBoostPSI = 0,
     currentBoostPSI = 0,
     currentTurboRPM = 0,
     maxWastegatePSI = 0,
+    maxCurvePSI = 0,
     maxTurboAV = 1,
     maxTurboRPM = 100000,
+    backPressureCoef = 0.0005,
+    frictionCoef = 0.01,
     damageTempThreshold = 1000,
     originalAntilagMaxPower = 0,
     calibratedAntilagMaxPower = 0,
+    activeAntilagMaxPower = 0,
     patchedPower = false,
+    recalCooldown = 0,
+    externalWgOffsetPa = 0,
+    wgOverrideActive = false,
+    lastBaseWgPSI = 0,
     upvalues = {}
   }
 
-  local tc = engine.turbocharger
-  if tc and tc.isExisting then
-    ctx.hasTurbo = true
-    local fnFixed = tc.updateFixedStep
-    local fnGFX = tc.updateGFX
-
-    local wantedFixed = {
-      antilagMaxPower = true,
-      backPressureCoef = true,
-      frictionCoef = true,
-      maxTurboAV = true,
-      maxExhaustPower = true,
-      wastegateTargetBoost = true,
-      turbo = true,
-      curTurboAV = true,
-      turboPressure = true,
-      turboPressureRaw = true,
-      wastegateFactor = true,
-      bovEngaged = true
-    }
-    local wantedGFX = {
-      maxWastegateLimit = true,
-      maxWastegateStart = true,
-      maxTurboPressure = true,
-      turboDamageThresholdTemperature = true
-    }
-
-    local uvFixed = findUpvalues(fnFixed, wantedFixed)
-    local uvGFX = findUpvalues(fnGFX, wantedGFX)
-    ctx.fnFixed = fnFixed
-    ctx.fnGFX = fnGFX
-    ctx.upvalues.fixed = uvFixed
-    ctx.upvalues.gfx = uvGFX
-
-    local turboTable = uvFixed.turbo and uvFixed.turbo.value or (v and v.data and v.data.turbocharger)
-    ctx.turboTable = turboTable
-
-    local maxTurboAV = (uvFixed.maxTurboAV and uvFixed.maxTurboAV.value) or 10000
-    ctx.maxTurboAV = max(maxTurboAV, 100)
-    ctx.maxTurboRPM = ctx.maxTurboAV * AV_TO_RPM
-
-    local backPressureCoef = (uvFixed.backPressureCoef and uvFixed.backPressureCoef.value) or (turboTable and turboTable.backPressureCoef) or 0.0005
-    local frictionCoef = (uvFixed.frictionCoef and uvFixed.frictionCoef.value) or (turboTable and turboTable.frictionCoef) or 0.01
-    local maxExhaustPower = (uvFixed.maxExhaustPower and uvFixed.maxExhaustPower.value) or (turboTable and turboTable.maxExhaustPower) or 1000
-
-    local maxWastegatePa = (uvGFX.maxWastegateLimit and uvGFX.maxWastegateLimit.value)
-      or (uvGFX.maxTurboPressure and uvGFX.maxTurboPressure.value)
-      or ((electrics.values.turboBoostMax or 15) * PSI_TO_PA)
-    if maxWastegatePa <= 0 then
-      maxWastegatePa = 15 * PSI_TO_PA
-    end
-    ctx.maxWastegatePSI = max(maxWastegatePa * PA_TO_PSI, 4.0)
-
-    ctx.damageTempThreshold = (uvGFX.turboDamageThresholdTemperature and uvGFX.turboDamageThresholdTemperature.value)
-      or (turboTable and turboTable.damageThresholdTemperature)
-      or 1000
-
-    local origPower = (uvFixed.antilagMaxPower and uvFixed.antilagMaxPower.value) or 0
-    ctx.originalAntilagMaxPower = origPower
-
-    -- Calculate exact turbine RPM for 100% wastegate pressure and exact steady-state drag power
-    local fullBoostRPM = findTurboRPMForPSI(turboTable, ctx.maxTurboRPM, ctx.maxWastegatePSI)
-    local fullBoostAV = fullBoostRPM * RPM_TO_AV
-    local steadyDragPower = (fullBoostAV * fullBoostAV * backPressureCoef) + frictionCoef
-    -- 2.25x steady drag gives realistic, snappy spool response respecting each turbo's real inertia
-    local calibratedPower = max(steadyDragPower * 2.25, frictionCoef * 2.5, 45)
-    -- Cap relative to turbo's maxExhaustPower so tiny/huge turbos remain realistic and stable
-    calibratedPower = min(calibratedPower, max(maxExhaustPower * 1.25, steadyDragPower * 2.5))
-    -- If vehicle already had factory rally maxAntilagPower, ensure we have at least that much authority
-    ctx.calibratedAntilagMaxPower = max(origPower, calibratedPower)
-
-    -- Scale PID proportional gain to turbine AV range so both 60k RPM and 240k RPM turbos control smoothly
-    local kp = clamp(120.0 / max(fullBoostAV, 1000), 0.004, 0.08)
-    local ki = kp * 0.25
-    ctx.pid = newPIDParallel(kp, ki, 0.0, 0, 1, 1, 3, -0.2, 0.3)
-
-    -- Precompute mode target turbo AVs for fast runtime lookups
-    ctx.fullBoostRPM = fullBoostRPM
-    ctx.fullBoostAV = fullBoostAV
-
-    -- Sandbox-safe official turbocharger.init() injection:
-    -- Sets calibrated maxAntilagPower ONCE on spawn. When ALS is OFF, antilagCoef == 0,
-    -- so antilagPower = 0 * maxAntilagPower = 0 (zero impact on normal driving).
-    -- Sounds initialized by initSounds() are untouched, and reset() preserves maxAntilagPower.
-    if origPower < calibratedPower * 0.85 and turboTable and type(tc.init) == "function" then
-      local patchedData = deepcopy(turboTable)
-      patchedData.turboPressureCurve = nil
-      patchedData.turboExhaustCurve = nil
-      patchedData.turboEfficiencyCurve = nil
-      patchedData.maxAntilagPower = ctx.calibratedAntilagMaxPower
-      tc.init(engine, patchedData)
-
-      -- Refresh upvalue handles after re-init
-      ctx.fnFixed = tc.updateFixedStep
-      ctx.fnGFX = tc.updateGFX
-      ctx.upvalues.fixed = findUpvalues(ctx.fnFixed, wantedFixed)
-      ctx.upvalues.gfx = findUpvalues(ctx.fnGFX, wantedGFX)
-      ctx.turboTable = (ctx.upvalues.fixed.turbo and ctx.upvalues.fixed.turbo.value) or turboTable
-      local verifiedPower = (ctx.upvalues.fixed.antilagMaxPower and ctx.upvalues.fixed.antilagMaxPower.value) or 0
-      ctx.patchedPower = (verifiedPower >= ctx.calibratedAntilagMaxPower * 0.9)
-      log("I", "antiLagSystem", string.format(
-        "Turbo %s initialized with Universal ALS power: maxBoost=%.1f PSI, fullBoostRPM=%.0f, ALPower=%.1f (orig=%.1f, verified=%.1f)",
-        ctx.name, ctx.maxWastegatePSI, fullBoostRPM, ctx.calibratedAntilagMaxPower, origPower, verifiedPower
-      ))
-    else
-      ctx.patchedPower = (origPower > 0)
-      log("I", "antiLagSystem", string.format(
-        "Turbo %s using native ALS power: maxBoost=%.1f PSI, fullBoostRPM=%.0f, ALPower=%.1f",
-        ctx.name, ctx.maxWastegatePSI, fullBoostRPM, origPower
-      ))
-    end
+  if engine.turbocharger and engine.turbocharger.isExisting then
+    calibrateTurboContext(ctx, false)
   end
 
   return ctx
@@ -475,11 +629,11 @@ local function discoverSystems()
     end
   end
 
-  -- Auto-calibrate sensible default 2-Step Launch RPM for this engine
+  -- Auto-calibrate sensible default 2-Step Launch RPM for this engine (supports low-RPM diesels too)
   if primaryCtx then
     local idle = primaryCtx.idleRPM
     local maxR = primaryCtx.maxRPM
-    launchRPMMin = max(1500, floor((idle * 1.6) / 250) * 250)
+    launchRPMMin = max(1000, floor((idle * 1.5) / 250) * 250)
     launchRPMMax = max(launchRPMMin + 500, floor((maxR * 0.85) / 250) * 250)
     local idealLaunch = idle + (maxR - idle) * 0.50
     launchRPM = clamp(floor((idealLaunch + 125) / 250) * 250, launchRPMMin, launchRPMMax)
@@ -502,7 +656,46 @@ local function notifyUser(msg, duration, category)
   guihooks.message(msg, duration or 2.5, category or "vehicle.universalAntiLag.status")
 end
 
--- Emit exhaust bangs & flames from intact exhaust end nodes
+-- Emit continuous dark diesel soot stream (ZERO flame particles!)
+local function emitDieselSootStream(ctx, intensity)
+  local eng = ctx.engine
+  local thermals = eng.thermals
+  if not thermals or not thermals.exhaustEndNodes then
+    return
+  end
+
+  local endNodes = thermals.exhaustEndNodes
+  if #endNodes == 0 then
+    return
+  end
+
+  local airspeed = electrics.values.airspeed or 0
+  local lightSmoke = airspeed < 10 and 40 or 41
+  local heavySmoke = airspeed < 10 and 42 or 43
+  local emitted = false
+
+  for _, n in ipairs(endNodes) do
+    if n.finish and n.start and not obj:inWater(n.finish) then
+      if intensity <= 1 then
+        obj:addParticleByNodesRelative(n.finish, n.start, -6, lightSmoke, 0, 1)
+      elseif intensity == 2 then
+        obj:addParticleByNodesRelative(n.finish, n.start, -8, heavySmoke, 0, 1)
+        obj:addParticleByNodesRelative(n.finish, n.start, -6, lightSmoke, 0, 1)
+      else
+        obj:addParticleByNodesRelative(n.finish, n.start, -11, heavySmoke, 0, 1)
+        obj:addParticleByNodesRelative(n.finish, n.start, -7, heavySmoke, 0, 1)
+        obj:addParticleByNodesRelative(n.finish, n.start, -9, lightSmoke, 0, 1)
+      end
+      emitted = true
+    end
+  end
+
+  if emitted then
+    smokeBurstCount = smokeBurstCount + 1
+  end
+end
+
+-- Emit exhaust bangs & flames (gasoline) OR thick black diesel soot smoke with ZERO flames (diesel)
 local function triggerExhaustBang(ctx, intensity, isShift, volumeScale)
   local eng = ctx.engine
   local thermals = eng.thermals
@@ -516,60 +709,154 @@ local function triggerExhaustBang(ctx, intensity, isShift, volumeScale)
   end
 
   local airspeed = electrics.values.airspeed or 0
-  local smokeType = airspeed < 10 and 44 or 45
+  local lightSmoke = airspeed < 10 and 40 or 41
+  local heavySmoke = airspeed < 10 and 42 or 43
+  local graySmoke = airspeed < 10 and 44 or 45
+
+  if ctx.isDiesel then
+    -- Diesel engines NEVER shoot flames: emit dense black diesel smoke + muffled hardcut/popcorn exhaust bark
+    local sample = ctx.sounds.multi
+    local baseVol = ctx.sounds.baseMultiVol or 0.85
+    local emittedSmoke = false
+
+    for _, n in ipairs(endNodes) do
+      if n.finish and not obj:inWater(n.finish) then
+        local muffling = n.afterFireMufflingCoef or 0.6
+        local color = clamp(0.85 - muffling * 0.55, 0.25, 0.85)
+        local vol = clamp((n.afterFireVolumeCoef or 1.0) * baseVol * (volumeScale or 1.0) * 0.72, 0.18, 1.05)
+        local pitch = 0.72 + random() * 0.14
+        obj:playSFXOnceCT(sample, n.finish, vol, pitch, color, 0)
+
+        if n.start and intensity >= 1 then
+          if intensity == 1 then
+            obj:addParticleByNodesRelative(n.finish, n.start, -6, lightSmoke, 0, 1)
+            obj:addParticleByNodesRelative(n.finish, n.start, -9, heavySmoke, 0, 1)
+          elseif intensity == 2 then
+            obj:addParticleByNodesRelative(n.finish, n.start, -7, heavySmoke, 0, 1)
+            obj:addParticleByNodesRelative(n.finish, n.start, -12, heavySmoke, 0, 1)
+            obj:addParticleByNodesRelative(n.finish, n.start, -10, lightSmoke, 0, 1)
+          else
+            obj:addParticleByNodesRelative(n.finish, n.start, -6, heavySmoke, 0, 1)
+            obj:addParticleByNodesRelative(n.finish, n.start, -10, heavySmoke, 0, 1)
+            obj:addParticleByNodesRelative(n.finish, n.start, -15, heavySmoke, 0, 1)
+            obj:addParticleByNodesRelative(n.finish, n.start, -12, lightSmoke, 0, 1)
+            obj:addParticleByNodesRelative(n.finish, n.start, -4, graySmoke, 0, 1)
+          end
+          emittedSmoke = true
+        end
+      end
+    end
+
+    if emittedSmoke then
+      smokeBurstCount = smokeBurstCount + 1
+    end
+    return
+  end
+
+  -- Gasoline / Petrol engines: authentic gunshot/pop + flames scaled to intensity
   local sample = isShift and ctx.sounds.shift or (intensity >= 2 and ctx.sounds.single or ctx.sounds.multi)
   local baseVol = isShift and ctx.sounds.baseShiftVol or ctx.sounds.baseSingleVol
+  local emittedFlame = false
 
   for _, n in ipairs(endNodes) do
     if n.finish and not obj:inWater(n.finish) then
-      -- Audio gunshot/pop with slight pitch variation for realism
       local muffling = n.afterFireMufflingCoef or 0.5
       local color = clamp(1.0 - muffling * 0.65, 0.35, 1.0)
       local vol = clamp((n.afterFireVolumeCoef or 1.0) * baseVol * (volumeScale or 1.0), 0.25, 1.5)
       local pitch = 0.90 + random() * 0.22
       obj:playSFXOnceCT(sample, n.finish, vol, pitch, color, 0)
 
-      -- Visual exhaust flames & exhaust puff scaled to intensity (1=Street, 2=Sport, 3=Rally/2-Step/Rolling)
       if n.start and intensity >= 1 then
         if intensity == 1 then
-          -- Mild street flash (chance-based crisp orange/blue pop)
           if random() < 0.65 then
             obj:addParticleByNodesRelative(n.finish, n.start, -11, 62, 0, 1)
             obj:addParticleByNodesRelative(n.finish, n.start, -9, 64, 0, 1)
+            emittedFlame = true
           end
         elseif intensity == 2 then
-          -- Sport vibrant flame burst
           obj:addParticleByNodesRelative(n.finish, n.start, -14, 61, 0, 1)
           obj:addParticleByNodesRelative(n.finish, n.start, -10, 62, 0, 1)
           obj:addParticleByNodesRelative(n.finish, n.start, -18, 63, 0, 1)
           obj:addParticleByNodesRelative(n.finish, n.start, -9, 64, 0, 1)
-          obj:addParticleByNodesRelative(n.finish, n.start, -4, smokeType, 0, 1)
+          obj:addParticleByNodesRelative(n.finish, n.start, -4, graySmoke, 0, 1)
+          emittedFlame = true
         else
-          -- Full WRC Rally / 2-Step / Rolling fireball + smoke puff
           obj:addParticleByNodesRelative(n.finish, n.start, -16, 61, 0, 1)
           obj:addParticleByNodesRelative(n.finish, n.start, -11, 62, 0, 1)
           obj:addParticleByNodesRelative(n.finish, n.start, -22, 63, 0, 1)
           obj:addParticleByNodesRelative(n.finish, n.start, -9, 64, 0, 1)
           obj:addParticleByNodesRelative(n.finish, n.start, -13, 65, 0, 1)
-          obj:addParticleByNodesRelative(n.finish, n.start, -5, smokeType, 0, 1)
-          obj:addParticleByNodesRelative(n.finish, n.start, -3, smokeType, 0, 1)
+          obj:addParticleByNodesRelative(n.finish, n.start, -5, graySmoke, 0, 1)
+          obj:addParticleByNodesRelative(n.finish, n.start, -3, graySmoke, 0, 1)
+          emittedFlame = true
         end
       end
     end
   end
+
+  if emittedFlame then
+    flameBurstCount = flameBurstCount + 1
+  end
+end
+
+-- Restore untouched stock/external-ECU wastegate offset whenever partial-throttle cap is not active
+local function restoreWastegateOffset(ctx)
+  if ctx and ctx.wgOverrideActive and ctx.engine and ctx.engine.turbocharger and type(ctx.engine.turbocharger.setWastegateOffset) == "function" then
+    ctx.engine.turbocharger.setWastegateOffset((ctx.externalWgOffsetPa or 0) * PA_TO_PSI)
+    ctx.wgOverrideActive = false
+  end
+end
+
+-- Read un-overridden live base wastegate target (respects per-gear boost tables & external ECU offsets)
+local function getLiveBaseWastegatePSI(ctx)
+  local uvG = ctx.upvalues and ctx.upvalues.gfx
+  if not ctx.wgOverrideActive and uvG and uvG.wastegateOffset then
+    local liveOff = getUpvalue(ctx.fnGFX, uvG.wastegateOffset.index)
+    if type(liveOff) == "number" then
+      ctx.externalWgOffsetPa = liveOff
+    end
+  end
+
+  local rawGearPSI = nil
+  if uvG and uvG.wastegateStartPerGear then
+    local wgStartPa = getUpvalue(ctx.fnGFX, uvG.wastegateStartPerGear.index)
+    local wgRangePa = (uvG.wastegateRangePerGear and getUpvalue(ctx.fnGFX, uvG.wastegateRangePerGear.index)) or 0
+    if type(wgStartPa) == "number" and wgStartPa > (1 * PSI_TO_PA) then
+      rawGearPSI = (wgStartPa + (type(wgRangePa) == "number" and wgRangePa or 0) * 0.5) * PA_TO_PSI
+    end
+  end
+
+  local wgPSI = ctx.maxWastegatePSI
+  if rawGearPSI then
+    wgPSI = max(rawGearPSI + (ctx.externalWgOffsetPa or 0) * PA_TO_PSI, 2.0)
+  elseif not ctx.wgOverrideActive then
+    local currentWgPa = ctx.upvalues.fixed and ctx.upvalues.fixed.wastegateTargetBoost and getUpvalue(ctx.fnFixed, ctx.upvalues.fixed.wastegateTargetBoost.index)
+    if type(currentWgPa) == "number" and currentWgPa > (2 * PSI_TO_PA) then
+      wgPSI = currentWgPa * PA_TO_PSI
+    end
+  elseif (ctx.lastBaseWgPSI or 0) > 2.0 then
+    wgPSI = ctx.lastBaseWgPSI
+  end
+
+  if ctx.maxCurvePSI and ctx.maxCurvePSI > 4.0 then
+    wgPSI = min(wgPSI, ctx.maxCurvePSI * 0.99)
+  end
+  ctx.lastBaseWgPSI = wgPSI
+  return wgPSI, rawGearPSI
 end
 
 -- Compute live target turbo AV respecting per-gear wastegate limit if present
 local function getTargetTurboAV(ctx, boostFraction)
-  local currentWgPa = ctx.upvalues.fixed and ctx.upvalues.fixed.wastegateTargetBoost and getUpvalue(ctx.fnFixed, ctx.upvalues.fixed.wastegateTargetBoost.index)
-  local wgPSI = ctx.maxWastegatePSI
-  if type(currentWgPa) == "number" and currentWgPa > (2 * PSI_TO_PA) then
-    wgPSI = min(ctx.maxWastegatePSI, currentWgPa * PA_TO_PSI)
-  end
-  local targetPSI = clamp(wgPSI * boostFraction, 2.0, wgPSI * 0.98)
+  local wgPSI, rawGearPSI = getLiveBaseWastegatePSI(ctx)
+  -- Cap just below wastegateTargetBoost (98.5%) so wastegateIntegral never winds up & causes boost sag/surge;
+  -- allow smooth proportional targeting all the way down to 0 PSI just above the 20% throttle deadzone.
+  local targetPSI = clamp(wgPSI * boostFraction, 0.0, wgPSI * 0.985)
   ctx.targetBoostPSI = targetPSI
+  if targetPSI <= 0.05 then
+    return 0, wgPSI, rawGearPSI
+  end
   local targetRPM = findTurboRPMForPSI(ctx.turboTable, ctx.maxTurboRPM, targetPSI)
-  return targetRPM * RPM_TO_AV
+  return targetRPM * RPM_TO_AV, wgPSI, rawGearPSI
 end
 
 -- Update UI payload & broadcast to AntiLagHUD app
@@ -604,6 +891,10 @@ local function broadcastState(force)
 
   statePayload.hasCombustion = hasCombustionEngine
   statePayload.hasTurbo = hasTurboEngine
+  statePayload.isDiesel = (primaryCtx and primaryCtx.isDiesel) or false
+  statePayload.throttleDeadzone = THROTTLE_DEADZONE
+  statePayload.flameBurstCount = flameBurstCount
+  statePayload.smokeBurstCount = smokeBurstCount
   statePayload.isEnabled = isEnabled
   statePayload.mode = isEnabled and selectedModeId or "off"
   statePayload.modeLabel = mode.shortLabel
@@ -686,6 +977,7 @@ local function setEnabled(enabled, silent)
       setNativeControllersSuppressed(false)
     end
     for _, ctx in ipairs(engines) do
+      restoreWastegateOffset(ctx)
       ctx.engine:setAntilagCoef(0)
       ctx.currentCoef = 0
       ctx.targetBoostPSI = 0
@@ -855,16 +1147,8 @@ local function setManualHold(held)
     if hasTurboEngine then
       setNativeControllersSuppressed(true)
     end
-    -- Capture current RPM for Rolling Anti-Lag when moving
-    local speed = (obj and obj.getVelocity and obj:getVelocity():length()) or abs(electrics.values.wheelspeed or 0)
-    if primaryCtx and speed > 3.0 then
-      local eng = primaryCtx.engine
-      local minRollAV = max(primaryCtx.idleRPM * 2.0, primaryCtx.maxRPM * 0.28) * RPM_TO_AV
-      local maxRollAV = primaryCtx.maxRPM * 0.88 * RPM_TO_AV
-      rollingLockAV = clamp(eng.outputAV1 or minRollAV, minRollAV, maxRollAV)
-    else
-      rollingLockAV = nil
-    end
+    -- Rolling lock RPM is captured in updateGFX only once driver throttle exceeds the 20% deadzone
+    rollingLockAV = nil
   else
     rollingLockAV = nil
     if sparkCutArmed or sparkCutLatched then
@@ -877,9 +1161,14 @@ local function setManualHold(held)
     if not isEnabled and not launchControlEnabled then
       setNativeControllersSuppressed(false)
       for _, ctx in ipairs(engines) do
+        restoreWastegateOffset(ctx)
         ctx.engine:setAntilagCoef(0)
         ctx.currentCoef = 0
         ctx.targetBoostPSI = 0
+      end
+    else
+      for _, ctx in ipairs(engines) do
+        restoreWastegateOffset(ctx)
       end
     end
   end
@@ -953,6 +1242,14 @@ local function updateGFX(dt)
   end
 
   local throttle = electrics.values.throttle or 0
+  -- Exact driver gas pedal [0..1] (immune to Arcade Reverse brake->throttle inversion)
+  local driverThrottle = clamp(
+    electrics.values.throttleOverride
+      or (input and input.throttle)
+      or (input and input.state and input.state.throttle and input.state.throttle.val)
+      or 0,
+    0, 1
+  )
   local brake = max(electrics.values.brake or 0, (input and input.brake) or 0)
   -- Read ONLY direct user clutch input (never electrics.values.clutch, which BeamNG's Clutch Assistant holds at 1 while stopped)
   local userClutch = max((input and input.clutch) or 0, (input and input.state and input.state.clutch and input.state.clutch.val) or 0)
@@ -966,9 +1263,10 @@ local function updateGFX(dt)
   local engineAV = eng.outputAV1 or 0
   local engineRPM = engineAV * AV_TO_RPM
 
-  -- Track turbo telemetry even when OFF so HUD always displays live boost & turbo RPM
+  -- Track turbo telemetry & detect external turbo re-init (e.g. ECU tuner stage changes)
   for _, ctx in ipairs(engines) do
     if ctx.hasTurbo then
+      syncTurboCalibrationIfChanged(ctx, dt)
       local tc = ctx.engine.turbocharger
       ctx.currentTurboRPM = (tc.turboAV or 0) * AV_TO_RPM
       ctx.currentBoostPSI = electrics.values.turboBoost or 0
@@ -980,6 +1278,7 @@ local function updateGFX(dt)
     sparkCutArmed = false
     sparkCutJustFired = false
     for _, ctx in ipairs(engines) do
+      restoreWastegateOffset(ctx)
       ctx.engine:setAntilagCoef(0)
       ctx.currentCoef = 0
       ctx.targetBoostPSI = 0
@@ -1028,68 +1327,73 @@ local function updateGFX(dt)
   local isStationary = (groundSpeed <= (currentState == "launch" and 3.5 or 2.2))
   local launchHoldInput = (brake >= 0.15) or (parkingbrake >= 0.35) or (userClutch >= 0.35) or (gearIndex == 0)
 
-  -- Priority 1: Manual Hold [U]
+  -- Priority 1: Manual / Rolling Hold [U]
+  -- Requires gas pedal above 20% lower deadzone; scales boost smoothly with throttle up to near-max at 100% gas.
   if manualHoldActive then
-    if groundSpeed > 3.0 and throttle >= 0.35 then
-      -- ROLLING ANTI-LAG: Lock RPM & spool turbo to 95% max boost!
-      activeRole = "rolling"
-      if not rollingLockAV then
-        local minRollAV = max(primaryCtx.idleRPM * 2.0, primaryCtx.maxRPM * 0.28) * RPM_TO_AV
-        local maxRollAV = primaryCtx.maxRPM * 0.88 * RPM_TO_AV
-        rollingLockAV = clamp(engineAV, minRollAV, maxRollAV)
+    local maxFrac = (groundSpeed > 3.0) and MAX_ROLLING_BOOST_FRAC or MAX_LAUNCH_BOOST_FRAC
+    local boostFrac, normThr = computeThrottleBoostRatio(driverThrottle, maxFrac)
+
+    if boostFrac > 0 then
+      if groundSpeed > 3.0 then
+        -- ROLLING ANTI-LAG: Lock RPM & scale turbo boost smoothly with throttle (20%..100% -> 0%..98%)
+        activeRole = "rolling"
+        if not rollingLockAV then
+          local minRollAV = max(primaryCtx.idleRPM * 2.0, primaryCtx.maxRPM * 0.28) * RPM_TO_AV
+          local maxRollAV = primaryCtx.maxRPM * 0.88 * RPM_TO_AV
+          rollingLockAV = clamp(engineAV, minRollAV, maxRollAV)
+        end
+        sparkCutTargetAV = rollingLockAV
+        sparkCutHysteresisAV = 75 * RPM_TO_AV
+        sparkCutArmed = true
+      elseif isStationary then
+        -- Stationary Momentary 2-Step Launch: Hold launchRPM & scale boost smoothly with throttle (20%..100% -> 0%..97.5%)
+        activeRole = "launch"
+        rollingLockAV = nil
+        sparkCutTargetAV = launchRPM * RPM_TO_AV
+        sparkCutHysteresisAV = 150 * RPM_TO_AV
+        sparkCutArmed = true
+      else
+        -- Low-speed roll (2.2..3.0 m/s) with pedal above deadzone
+        activeRole = "manual"
+        rollingLockAV = nil
+        sparkCutArmed = false
       end
-      sparkCutTargetAV = rollingLockAV
-      sparkCutHysteresisAV = 75 * RPM_TO_AV
-      sparkCutArmed = true
-      desiredBoostFraction = 0.95
-      bangIntensity = 3
-      bangIntervalMin = 0.045
-      bangIntervalMax = 0.085
-      bangVolScale = 1.2
-      heatRate = 65.0
-      fuelRate = 14000.0
-    elseif isStationary and throttle >= 0.25 then
-      -- Momentary 2-Step Launch while holding [U] + Throttle stationary
-      activeRole = "launch"
-      sparkCutTargetAV = launchRPM * RPM_TO_AV
-      sparkCutHysteresisAV = 150 * RPM_TO_AV
-      sparkCutArmed = true
-      desiredBoostFraction = 0.90
-      bangIntensity = 3
-      bangIntervalMin = 0.048
-      bangIntervalMax = 0.085
-      bangVolScale = 1.15
-      heatRate = 55.0
-      fuelRate = 12000.0
-    elseif engineRPM >= primaryCtx.idleRPM * 1.25 then
-      -- Manual ALS spool override
-      activeRole = "manual"
-      sparkCutArmed = false
-      desiredBoostFraction = 0.92
-      bangIntensity = 3
-      bangIntervalMin = 0.055
-      bangIntervalMax = 0.105
-      bangVolScale = 1.15
-      heatRate = 60.0
-      fuelRate = 12000.0
+
+      desiredBoostFraction = boostFrac
+      bangIntensity = normThr < 0.35 and 1 or (normThr < 0.70 and 2 or 3)
+      bangIntervalMin = 0.048 + (1.0 - normThr) * 0.055
+      bangIntervalMax = 0.085 + (1.0 - normThr) * 0.085
+      bangVolScale = 0.70 + 0.50 * normThr
+      heatRate = 20.0 + 45.0 * normThr
+      fuelRate = 4000.0 + 10000.0 * normThr
     else
+      -- Pedal <= 20% deadzone (or off throttle): NEVER spool turbo or fire bangs/flames/smoke
+      rollingLockAV = nil
+      if sparkCutArmed or sparkCutLatched then
+        for _, ctx in ipairs(engines) do
+          ctx.engine.ignitionCutTime = 0
+        end
+      end
       sparkCutArmed = false
+      sparkCutLatched = false
       activeRole = "standby"
     end
 
   -- Priority 2: Stationary 2-Step Launch Control [Shift+U]
-  elseif launchControlEnabled and isStationary and throttle >= 0.25 and launchHoldInput then
+  -- Requires gas pedal above 20% lower deadzone; scales boost smoothly with throttle up to near-max at 100% gas.
+  elseif launchControlEnabled and isStationary and launchHoldInput and driverThrottle > (THROTTLE_DEADZONE + 0.002) then
+    local boostFrac, normThr = computeThrottleBoostRatio(driverThrottle, MAX_LAUNCH_BOOST_FRAC)
     activeRole = "launch"
     sparkCutTargetAV = launchRPM * RPM_TO_AV
     sparkCutHysteresisAV = 150 * RPM_TO_AV
     sparkCutArmed = true
-    desiredBoostFraction = 0.88
-    bangIntensity = 3
-    bangIntervalMin = 0.050
-    bangIntervalMax = 0.090
-    bangVolScale = 1.15
-    heatRate = 52.0
-    fuelRate = 11000.0
+    desiredBoostFraction = boostFrac
+    bangIntensity = normThr < 0.35 and 1 or (normThr < 0.70 and 2 or 3)
+    bangIntervalMin = 0.050 + (1.0 - normThr) * 0.055
+    bangIntervalMax = 0.090 + (1.0 - normThr) * 0.085
+    bangVolScale = 0.70 + 0.45 * normThr
+    heatRate = 18.0 + 36.0 * normThr
+    fuelRate = 3500.0 + 8000.0 * normThr
 
   -- Priority 3: Standard Decel / Braking / Shift Anti-Lag [G / Y]
   else
@@ -1222,38 +1526,60 @@ local function updateGFX(dt)
 
   -- Apply Anti-Lag torque coefficient to every turbocharged engine
   local anyAlsFiring = (activeRole == "als" or activeRole == "launch" or activeRole == "rolling" or activeRole == "manual")
+  local isThrottleMapped = (activeRole == "launch" or activeRole == "rolling" or activeRole == "manual")
   local maxAppliedCoef = 0
 
   for _, ctx in ipairs(engines) do
     local e = ctx.engine
     if anyAlsFiring and ctx.hasTurbo then
-      local targetAV = getTargetTurboAV(ctx, desiredBoostFraction)
+      -- Prevent BeamNG's BOV logic (highLoadDrop / loadLow) from dumping boost while ALS / 2-Step / Rolling / Manual spool is active.
+      -- turbocharger.lua checks `assignedEngine.revLimiterWasActiveTimer > 0.1` right after our updateGFX.
+      e.revLimiterWasActiveTimer = 0
+
+      local targetAV, baseWgPSI, rawGearPSI = getTargetTurboAV(ctx, desiredBoostFraction)
       local curTurboAV = e.turbocharger.turboAV or 0
 
-      local rawCoef
-      if activeRole == "rolling" or activeRole == "launch" then
-        -- Aggressive spool-up on 2-step & rolling ALS, gently tapering right at target to prevent surge
-        local deficitRatio = clamp((targetAV - curTurboAV) / max(targetAV * 0.25, 1), 0, 1)
-        local pidCoef = ctx.pid:get(curTurboAV, targetAV, dt)
-        -- Maintain at least 0.55 base coef while building boost so BOV stays shut and turbine spools fast
-        rawCoef = clamp(max(pidCoef, 0.55 + deficitRatio * 0.45), 0, 1)
-        if curTurboAV >= targetAV * 1.01 then
-          rawCoef = clamp(pidCoef, 0.25, 0.70)
-        end
-      elseif activeRole == "manual" then
-        local pidCoef = ctx.pid:get(curTurboAV, targetAV, dt)
-        rawCoef = clamp(max(pidCoef, 0.65), 0, 1)
+      -- Dynamic partial-throttle wastegate cap:
+      -- On high-exhaust/VGT diesels & quick-spooling turbos where natural exhaust alone would overshoot partial-throttle targetPSI,
+      -- temporarily cap wastegate just above targetPSI and restore full stock/ECU wastegate immediately at full throttle or release.
+      if isThrottleMapped and desiredBoostFraction < 0.94 and rawGearPSI and type(e.turbocharger.setWastegateOffset) == "function" then
+        local wgCapPSI = min(baseWgPSI, ctx.targetBoostPSI + 0.25)
+        e.turbocharger.setWastegateOffset(wgCapPSI - rawGearPSI)
+        ctx.wgOverrideActive = true
       else
-        -- Decel / Braking / Shift ALS: smooth PID tracking to target turbo AV
-        local pidCoef = ctx.pid:get(curTurboAV, targetAV, dt)
-        -- Keep a minimum holding floor (~0.18) while active in Sport/Rally so BOV stays closed & sound stays responsive
-        local floorCoef = (mode.id == "rally" and 0.28) or (mode.id == "sport" and 0.16) or 0.08
-        if curTurboAV > targetAV * 1.03 then
-          rawCoef = clamp(pidCoef, 0.05, 0.50)
-        else
-          rawCoef = clamp(max(pidCoef, floorCoef), 0, 1)
-        end
+        restoreWastegateOffset(ctx)
       end
+
+      -- Read live turbocharger physics state for exact analytical feedforward (zero overshoot, zero drop, zero surge!)
+      local uvF = ctx.upvalues.fixed
+      local liveWgFactor = (uvF and uvF.wastegateFactor and getUpvalue(ctx.fnFixed, uvF.wastegateFactor.index)) or 1.0
+      local liveWearFric = (uvF and uvF.wearFrictionCoef and getUpvalue(ctx.fnFixed, uvF.wearFrictionCoef.index)) or 1.0
+      local liveDmgFric = (uvF and uvF.damageFrictionCoef and getUpvalue(ctx.fnFixed, uvF.damageFrictionCoef.index)) or 1.0
+      local liveDmgExh = (uvF and uvF.damageExhaustPowerCoef and getUpvalue(ctx.fnFixed, uvF.damageExhaustPowerCoef.index)) or 1.0
+      local liveExhStep = (uvF and uvF.exhaustPower and getUpvalue(ctx.fnFixed, uvF.exhaustPower.index)) or 0
+      -- turbocharger.updateFixedStep multiplies exhaustPower by engine.fixedStepTime (default 0.01s)
+      local fixedDt = max(e.fixedStepTime or 0.01, 1e-4)
+      local liveExhPower = max(liveExhStep / fixedDt, 0)
+
+      local steadyDrag = (targetAV * targetAV * ctx.backPressureCoef) + (ctx.frictionCoef * liveWearFric * liveDmgFric)
+      local effWg = clamp(liveWgFactor, 0.25, 1.0)
+      local neededTotalPower = steadyDrag / effWg
+      local neededAntilagPower = max(neededTotalPower - liveExhPower, 0)
+      local denom = max((ctx.activeAntilagMaxPower or 1) * max(liveDmgExh, 0.1), 1)
+      local ffCoef = clamp(neededAntilagPower / denom, 0.0, 1.0)
+
+      -- On diesel engines, also suppress BeamNG's native afterfire fuel buffers so a diesel never accidentally spits flames
+      if ctx.isDiesel then
+        e.instantAfterFireFuel = 0
+        e.sustainedAfterFireFuel = 0
+        e.shiftAfterFireFuel = 0
+        e.continuousAfterFireFuel = 0
+      end
+
+      -- Smooth closed-loop trim around exact feedforward (0.0 floor for throttle-mapped modes prevents partial-throttle overshoot)
+      local trimCoef = ctx.pid:get(curTurboAV, targetAV, dt)
+      local floorCoef = (activeRole == "als") and 0.04 or 0.0
+      local rawCoef = clamp(ffCoef + trimCoef, floorCoef, 1.0)
 
       local smoothedCoef = ctx.antilagCoefSmoother:getUncapped(rawCoef, dt)
       smoothedCoef = clamp(smoothedCoef, 0, 1)
@@ -1274,6 +1600,7 @@ local function updateGFX(dt)
         end
       end
     else
+      restoreWastegateOffset(ctx)
       local smoothedCoef = ctx.antilagCoefSmoother:getUncapped(0, dt)
       if smoothedCoef < 0.01 then
         smoothedCoef = 0
@@ -1287,11 +1614,26 @@ local function updateGFX(dt)
     end
   end
 
-  -- Synchronized Exhaust Bangs, Crackles & Flames
+  -- Synchronized Exhaust Bangs/Flames (Gasoline) or Thick Black Diesel Soot Smoke (Diesel)
   if anyAlsFiring then
     bangTimer = max(bangTimer - dt, 0)
+    dieselSmokeTimer = max(dieselSmokeTimer - dt, 0)
 
-    -- Double-bang follow-up for authentic irregular WRC rally crackle
+    -- Continuous diesel rolling-coal smoke stream while ALS/2-Step/Rolling is spooling a diesel engine
+    if dieselSmokeTimer <= 0 and (maxAppliedCoef > 0.03 or desiredBoostFraction > 0.05) then
+      local hasDieselEngine = false
+      for _, ctx in ipairs(engines) do
+        if ctx.isDiesel then
+          emitDieselSootStream(ctx, bangIntensity)
+          hasDieselEngine = true
+        end
+      end
+      if hasDieselEngine then
+        dieselSmokeTimer = (bangIntensity >= 3) and 0.055 or ((bangIntensity == 2) and 0.075 or 0.105)
+      end
+    end
+
+    -- Double-bang follow-up for authentic irregular WRC rally crackle (or extra smoke puff on diesel)
     if doubleBangPending then
       doubleBangTimer = doubleBangTimer - dt
       if doubleBangTimer <= 0 then
@@ -1306,12 +1648,15 @@ local function updateGFX(dt)
 
     local shouldFireBang = false
     if (activeRole == "launch" or activeRole == "rolling") and sparkCutJustFired then
-      -- Sync bangs directly to spark-cut events during 2-Step & Rolling ALS!
+      -- Sync bangs/smoke directly to spark-cut events during 2-Step & Rolling ALS!
       sparkCutJustFired = false
       if bangTimer <= 0 then
         shouldFireBang = true
       end
-    elseif (activeRole == "als" or activeRole == "manual") and bangTimer <= 0 and maxAppliedCoef > 0.08 then
+    elseif (activeRole == "launch" or activeRole == "rolling") and bangTimer <= 0 and maxAppliedCoef > 0.05 then
+      -- Smooth spool puffs/pops even while building boost below 2-step RPM at partial throttle
+      shouldFireBang = true
+    elseif (activeRole == "als" or activeRole == "manual") and bangTimer <= 0 and maxAppliedCoef > 0.04 then
       shouldFireBang = true
     end
 
@@ -1336,6 +1681,7 @@ local function updateGFX(dt)
     end
   else
     bangTimer = 0
+    dieselSmokeTimer = 0
     doubleBangPending = false
     sparkCutJustFired = false
   end
@@ -1485,7 +1831,10 @@ local function onReset()
   cooldownTimer = 0
   shiftAlsTimer = 0
   bangTimer = 0
+  dieselSmokeTimer = 0
   doubleBangPending = false
+  flameBurstCount = 0
+  smokeBurstCount = 0
   sparkCutArmed = false
   sparkCutLatched = false
   sparkCutJustFired = false
@@ -1493,6 +1842,7 @@ local function onReset()
   manualHoldActive = false
 
   for _, ctx in ipairs(engines) do
+    restoreWastegateOffset(ctx)
     ctx.pid:reset()
     ctx.antilagCoefSmoother:reset()
     ctx.currentCoef = 0
